@@ -107,6 +107,7 @@ namespace kickcat
 
                 ASSERT_EQ(dg.command, response.expected_command)
                     << "MockLink: unexpected command in processDatagrams";
+                processed_datagrams_.push_back(dg);
 
                 uint16_t buffer_size = std::max(dg.data_size, static_cast<uint16_t>(response.data.size()));
                 std::vector<uint8_t> buffer(buffer_size, 0);
@@ -150,6 +151,9 @@ namespace kickcat
 
         std::vector<PendingDatagram> const& pendingDatagrams() const { return pending_datagrams_; }
 
+        // Every datagram answered by processDatagrams(), in order, to check what was sent.
+        std::vector<PendingDatagram> const& processedDatagrams() const { return processed_datagrams_; }
+
     private:
         struct QueuedResponse
         {
@@ -159,6 +163,7 @@ namespace kickcat
         };
 
         std::vector<PendingDatagram> pending_datagrams_;
+        std::vector<PendingDatagram> processed_datagrams_;
         std::queue<QueuedResponse> queued_responses_;
         std::vector<LogicalFrameDescription> logical_mapping_;
         struct WtrResponse // wtr: writeThenRead

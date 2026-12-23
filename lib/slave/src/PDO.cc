@@ -8,48 +8,91 @@
 
 namespace kickcat
 {
+    std::vector<SyncManagerConfig> PDO::collectSms(SmRegisters const& registers, uint8_t direction)
+    {
+        // The first configured buffered SM of the direction, followed by the SMs of the same direction
+        // that extend it contiguously (e.g. one SM per process data byte).
+        std::vector<SyncManagerConfig> sms;
+        for (uint8_t i = 0; i < reg::SYNC_MANAGER_MAX; i++)
+        {
+            auto const& sync = registers[i];
+
+            // An empty SM has control 0, which would match a buffered input.
+            if (sync.length == 0)
+            {
+                continue;
+            }
+            if ((sync.control & 0x0F) != (SM_CONTROL_MODE_BUFFERED | direction))
+            {
+                continue;
+            }
+            if (not sms.empty())
+            {
+                auto const& last = sms.back();
+                if (sync.start_address != (last.start_address + last.length))
+                {
+                    continue;
+                }
+            }
+
+            if (direction == SM_CONTROL_DIRECTION_WRITE)
+            {
+                sms.push_back(SYNC_MANAGER_PI_OUT(i, sync.start_address, sync.length));
+            }
+            else
+            {
+                sms.push_back(SYNC_MANAGER_PI_IN(i, sync.start_address, sync.length));
+            }
+        }
+        return sms;
+    }
+
     int32_t PDO::configure()
     {
-        // A slave can lack either process data direction; findSm throws when its SM is absent.
+        // A slave can lack either process data direction.
         sm_input_  = SyncManagerConfig{0, 0, 0, 0, SyncManager::Unused};
         sm_output_ = SyncManagerConfig{0, 0, 0, 0, SyncManager::Unused};
 
-        try
+        // sm_input_/sm_output_ describe the whole contiguous range, as seen through the FMMU.
+        auto merge = [](std::vector<SyncManagerConfig> const& sms, SyncManagerConfig& out)
         {
-            auto [indexIn, pdoIn] = esc_->findSm(SM_CONTROL_MODE_BUFFERED | SM_CONTROL_DIRECTION_READ);
-            if (pdoIn.length > 0)
+            if (sms.empty())
             {
-                sm_input_ = SYNC_MANAGER_PI_IN(indexIn, pdoIn.start_address, pdoIn.length);
+                return;
             }
-        }
-        catch (std::exception const&)
+            out = sms.front();
+            out.length = static_cast<uint16_t>(sms.back().start_address + sms.back().length - out.start_address);
+        };
+
+        SmRegisters registers{};
+        for (uint8_t i = 0; i < reg::SYNC_MANAGER_MAX; i++)
         {
+            esc_->read(reg::SYNC_MANAGER + sizeof(SyncManager::Register) * i, &registers[i], sizeof(SyncManager::Register));
         }
 
-        try
-        {
-            auto [indexOut, pdoOut] = esc_->findSm(SM_CONTROL_MODE_BUFFERED | SM_CONTROL_DIRECTION_WRITE);
-            if (pdoOut.length > 0)
-            {
-                sm_output_ = SYNC_MANAGER_PI_OUT(indexOut, pdoOut.start_address, pdoOut.length);
-            }
-        }
-        catch (std::exception const&)
-        {
-        }
+        sm_inputs_  = collectSms(registers, SM_CONTROL_DIRECTION_READ);
+        sm_outputs_ = collectSms(registers, SM_CONTROL_DIRECTION_WRITE);
+        merge(sm_inputs_,  sm_input_);
+        merge(sm_outputs_, sm_output_);
 
         return 0;
     }
 
     StatusCode PDO::isConfigOk()
     {
-        if (sm_input_.type != SyncManager::Unused and not esc_->isSmValid(sm_input_))
+        for (auto const& sm : sm_inputs_)
         {
-            return StatusCode::INVALID_INPUT_CONFIGURATION;
+            if (not esc_->isSmValid(sm))
+            {
+                return StatusCode::INVALID_INPUT_CONFIGURATION;
+            }
         }
-        if (sm_output_.type != SyncManager::Unused and not esc_->isSmValid(sm_output_))
+        for (auto const& sm : sm_outputs_)
         {
-            return StatusCode::INVALID_OUTPUT_CONFIGURATION;
+            if (not esc_->isSmValid(sm))
+            {
+                return StatusCode::INVALID_OUTPUT_CONFIGURATION;
+            }
         }
 
         return StatusCode::ECAT_NO_ERROR;
@@ -57,17 +100,17 @@ namespace kickcat
 
     void PDO::activateOutput(bool is_activated)
     {
-        if (sm_output_.type != SyncManager::Unused)
+        if (not sm_outputs_.empty())
         {
-            esc_->setSmActivate({sm_output_}, is_activated);
+            esc_->setSmActivate(sm_outputs_, is_activated);
         }
     }
 
     void PDO::activateInput(bool is_activated)
     {
-        if (sm_input_.type != SyncManager::Unused)
+        if (not sm_inputs_.empty())
         {
-            esc_->setSmActivate({sm_input_}, is_activated);
+            esc_->setSmActivate(sm_inputs_, is_activated);
         }
     }
 
@@ -258,29 +301,48 @@ namespace kickcat
         }
     }
 
-    StatusCode PDO::configureMapping(CoE::Dictionary& dict)
+    bool PDO::collectMappings(CoE::Dictionary& dict, std::vector<SyncManagerConfig> const& sms, uint32_t max_size, std::vector<MappedEntry>& out)
     {
         // Assignment object is 0x1C10 + SM index (ETG.1000.6), not a fixed SM2/SM3:
-        // a mailboxless terminal carries process data on SM0/SM1.
+        // a mailboxless terminal carries process data on SM0/SM1. With several contiguous SMs,
+        // each one has its own assignment and its entries follow those of the previous SM.
+        uint32_t base = 0;  // in bytes
+        for (auto const& sm : sms)
+        {
+            std::vector<MappedEntry> sm_entries;
+            uint16_t assign_idx = static_cast<uint16_t>(0x1C10 + sm.index);
+            if (not collectMapping(dict, assign_idx, max_size, sm.length, sm_entries))
+            {
+                return false;
+            }
+            for (auto& entry : sm_entries)
+            {
+                entry.bit_offset = static_cast<uint16_t>(entry.bit_offset + base * 8);
+                if ((max_size > 0) and (((entry.bit_offset + entry.bits + 7u) / 8u) > max_size))
+                {
+                    slave_error("PDO::collectMappings mapping size exceeds buffer size\n");
+                    return false;
+                }
+                out.push_back(entry);
+            }
+            base += sm.length;
+        }
+        return true;
+    }
+
+    StatusCode PDO::configureMapping(CoE::Dictionary& dict)
+    {
         // Validate both directions before changing any dictionary entry.
         std::vector<MappedEntry> inputs;
-        if (hasInput())
+        if (hasInput() and not collectMappings(dict, sm_inputs_, input_size_, inputs))
         {
-            uint16_t assign_idx = static_cast<uint16_t>(0x1C10 + sm_input_.index);
-            if (not collectMapping(dict, assign_idx, input_size_, sm_input_.length, inputs))
-            {
-                return StatusCode::INVALID_INPUT_CONFIGURATION;
-            }
+            return StatusCode::INVALID_INPUT_CONFIGURATION;
         }
 
         std::vector<MappedEntry> outputs;
-        if (hasOutput())
+        if (hasOutput() and not collectMappings(dict, sm_outputs_, output_size_, outputs))
         {
-            uint16_t assign_idx = static_cast<uint16_t>(0x1C10 + sm_output_.index);
-            if (not collectMapping(dict, assign_idx, output_size_, sm_output_.length, outputs))
-            {
-                return StatusCode::INVALID_OUTPUT_CONFIGURATION;
-            }
+            return StatusCode::INVALID_OUTPUT_CONFIGURATION;
         }
 
         releaseMapping();

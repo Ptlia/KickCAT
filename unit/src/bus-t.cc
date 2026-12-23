@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+#include <map>
+
 #include "mocks/Link.h"
 #include "mocks/Time.h"
 
@@ -385,6 +387,116 @@ TEST_F(BusTest, logical_cmd)
 
     mock_link->handleProcess(Command::LRW, uint8_t{0}, 0);
     ASSERT_THROW(bus.processDataReadWrite([](DatagramState const&){ throw std::overflow_error(""); }), std::overflow_error);
+}
+
+
+namespace
+{
+    eeprom::SyncManagerEntry makeSiiSm(uint16_t start, uint16_t length, SyncManager::Type type)
+    {
+        eeprom::SyncManagerEntry sm{};
+        sm.start_address    = start;
+        sm.length           = length;
+        sm.control_register = 0x64;
+        if (type == SyncManager::Input)
+        {
+            sm.control_register = 0x20;
+        }
+        sm.enable = 1;
+        sm.type   = type;
+        return sm;
+    }
+
+    // SM registers written by the master after 'from', indexed by SM number.
+    std::map<int, SyncManager::Register> writtenSms(MockLink const& link, std::size_t from, uint16_t slave_address)
+    {
+        std::map<int, SyncManager::Register> sms;
+        auto const& datagrams = link.processedDatagrams();
+        for (std::size_t i = from; i < datagrams.size(); ++i)
+        {
+            auto const& dg = datagrams[i];
+            for (int sm = 0; sm < reg::SYNC_MANAGER_MAX; ++sm)
+            {
+                uint16_t address = static_cast<uint16_t>(reg::SYNC_MANAGER + sm * sizeof(SyncManager::Register));
+                if ((dg.command == Command::FPWR) and (dg.address == createAddress(slave_address, address))
+                    and (dg.data.size() == sizeof(SyncManager::Register)))
+                {
+                    std::memcpy(&sms[sm], dg.data.data(), sizeof(SyncManager::Register));
+                }
+            }
+        }
+        return sms;
+    }
+}
+
+
+TEST_F(BusTest, configureFMMUs_spans_contiguous_sync_managers)
+{
+    auto& slave = bus.slaves().at(0);
+    slave.sii.info.mailbox_protocol = eeprom::MailboxProtocol::None;
+
+    // The 48 output bytes are split over two contiguous SMs, as a slave with one SM per channel group.
+    slave.sii.syncManagers =
+    {
+        makeSiiSm(0x1000, 24, SyncManager::Output),
+        makeSiiSm(0x1018, 24, SyncManager::Output),
+        makeSiiSm(0x1200, 32, SyncManager::Input),
+    };
+
+    // configureFMMUs: SM2 + FMMU1 for inputs, SM0 + SM1 + FMMU0 for outputs
+    for (int i = 0; i < 5; ++i)
+    {
+        mock_link->handleProcess(Command::FPWR, uint8_t{0}, 1);
+    }
+
+    std::size_t from = mock_link->processedDatagrams().size();
+    uint8_t iomap[256];
+    bus.createMapping(iomap, sizeof(iomap));
+
+    ASSERT_EQ(0,  slave.output.sync_manager);
+    ASSERT_EQ(48, slave.output.bsize);
+
+    auto sms = writtenSms(*mock_link, from, slave.address);
+    ASSERT_EQ(3u, sms.size());
+    ASSERT_EQ(0x1000, sms[0].start_address);
+    ASSERT_EQ(24,     sms[0].length);
+    ASSERT_EQ(0x1018, sms[1].start_address);
+    ASSERT_EQ(24,     sms[1].length);
+    ASSERT_EQ(0x1200, sms[2].start_address);
+    ASSERT_EQ(32,     sms[2].length);
+}
+
+
+TEST_F(BusTest, configureFMMUs_uses_first_sync_manager_of_a_type)
+{
+    auto& slave = bus.slaves().at(0);
+    slave.sii.info.mailbox_protocol = eeprom::MailboxProtocol::None;
+
+    // Not contiguous: the first output SM carries the whole process data.
+    slave.sii.syncManagers =
+    {
+        makeSiiSm(0x1000, 48, SyncManager::Output),
+        makeSiiSm(0x1800, 48, SyncManager::Output),
+        makeSiiSm(0x1200, 32, SyncManager::Input),
+    };
+
+    for (int i = 0; i < 4; ++i)
+    {
+        mock_link->handleProcess(Command::FPWR, uint8_t{0}, 1);
+    }
+
+    std::size_t from = mock_link->processedDatagrams().size();
+    uint8_t iomap[256];
+    bus.createMapping(iomap, sizeof(iomap));
+
+    ASSERT_EQ(0, slave.output.sync_manager);
+
+    auto sms = writtenSms(*mock_link, from, slave.address);
+    ASSERT_EQ(2u, sms.size());
+    ASSERT_EQ(0x1000, sms[0].start_address);
+    ASSERT_EQ(48,     sms[0].length);
+    ASSERT_EQ(0x1200, sms[2].start_address);
+    ASSERT_EQ(32,     sms[2].length);
 }
 
 

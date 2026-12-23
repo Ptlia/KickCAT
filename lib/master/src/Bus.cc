@@ -512,6 +512,7 @@ namespace kickcat
                         if (sm.type == type)
                         {
                             mapping->sync_manager = i;
+                            break;  // the following contiguous SMs of this type are handled by configureFMMUs()
                         }
                     }
                     if (mapping->sync_manager == -1 and mapping->size != 0)
@@ -1039,15 +1040,41 @@ namespace kickcat
                 targeted_fmmu += 0x10;          // FMMU1 - inputs (slave to master)
             }
 
-            sm.start_address = sii_sm.start_address;
-            sm.length        = static_cast<uint16_t>(mapping.bsize);
-            sm.status        = 0x00; // RO register
-            sm.activate      = 0x01; // Sync Manager enable
-            sm.pdi_control   = 0x00; // RO register
-            link_->addDatagram(Command::FPWR,
-                              createAddress(slave.address, reg::SYNC_MANAGER + static_cast<uint16_t>(mapping.sync_manager * 8)),
-                              sm, process, error);
-            bus_info("SM[%" PRIi32 "] type %d - start address 0x%04x - length %d - flags: 0x%02x\n", mapping.sync_manager, type, sm.start_address, sm.length, sm.control);
+            // Process data may span several contiguous SII SMs of the same type (e.g. one SM per byte):
+            // each of them is configured, the FMMU covers the whole range.
+            auto const& sii_sms = slave.sii.syncManagers;
+            int32_t remaining   = mapping.bsize;
+            std::size_t sm_index = static_cast<std::size_t>(mapping.sync_manager);
+            while ((remaining > 0) and (sm_index < sii_sms.size()))
+            {
+                auto const& current = sii_sms[sm_index];
+                bool spans_next = false;
+                if ((sm_index + 1) < sii_sms.size())
+                {
+                    auto const& next = sii_sms[sm_index + 1];
+                    spans_next = (next.type == current.type) and (current.length != 0)
+                                 and (next.start_address == (current.start_address + current.length));
+                }
+
+                int32_t length = remaining;
+                if (spans_next and (current.length < remaining))
+                {
+                    length = current.length;
+                }
+
+                sm.start_address = current.start_address;
+                sm.length        = static_cast<uint16_t>(length);
+                sm.status        = 0x00; // RO register
+                sm.activate      = 0x01; // Sync Manager enable
+                sm.pdi_control   = 0x00; // RO register
+                link_->addDatagram(Command::FPWR,
+                                  createAddress(slave.address, reg::SYNC_MANAGER + static_cast<uint16_t>(sm_index * 8)),
+                                  sm, process, error);
+                bus_info("SM[%zu] type %d - start address 0x%04x - length %d - flags: 0x%02x\n", sm_index, type, sm.start_address, sm.length, sm.control);
+
+                remaining -= length;
+                ++sm_index;
+            }
 
             fmmu.logical_address    = mapping.address;
             fmmu.length             = static_cast<uint16_t>(mapping.bsize);

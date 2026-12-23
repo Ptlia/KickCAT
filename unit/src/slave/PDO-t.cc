@@ -818,3 +818,104 @@ TEST_F(PDOTest, configureMapping_mailboxless_input_on_sm0_uses_0x1C10)
     ASSERT_EQ(static_cast<void *>(input_), entry2->data);
     ASSERT_EQ(0x1234, *static_cast<uint16_t *>(entry2->data));
 }
+
+// ---- Process data over several contiguous SyncManagers ----
+
+class PDOSplitOutputTest : public PDOTest
+{
+public:
+    // Outputs split over SM2 and SM4 (one byte each), as a terminal with one SM per output byte.
+    void splitOutputs(uint16_t second_address)
+    {
+        setupSm(2, makeSM(PDO_OUT_ADDR,   1, SM_CONTROL_MODE_BUFFERED | SM_CONTROL_DIRECTION_WRITE));
+        setupSm(4, makeSM(second_address, 1, SM_CONTROL_MODE_BUFFERED | SM_CONTROL_DIRECTION_WRITE));
+        ON_CALL(esc_, read(smPdiAddr(4), _, sizeof(uint8_t)))
+            .WillByDefault(DoAll(
+                Invoke([](uint16_t, void *ptr, uint16_t)
+                       { *static_cast<uint8_t *>(ptr) = 0; }),
+                Return(sizeof(uint8_t))));
+        ASSERT_EQ(0, pdo_.configure());
+    }
+};
+
+TEST_F(PDOSplitOutputTest, configure_merges_contiguous_output_sms)
+{
+    splitOutputs(PDO_OUT_ADDR + 1);
+    ASSERT_TRUE(pdo_.hasOutput());
+    ASSERT_EQ(StatusCode::ECAT_NO_ERROR, pdo_.isConfigOk());
+
+    EXPECT_CALL(esc_, read(_, _, _)).Times(AnyNumber());
+    EXPECT_CALL(esc_, read(PDO_OUT_ADDR, static_cast<void *>(output_), 2)).WillOnce(Return(2));
+    pdo_.updateOutput();
+
+    EXPECT_CALL(esc_, write(smPdiAddr(2), _, sizeof(uint8_t))).Times(1);
+    EXPECT_CALL(esc_, write(smPdiAddr(4), _, sizeof(uint8_t))).Times(1);
+    pdo_.activateOutput(true);
+}
+
+TEST_F(PDOSplitOutputTest, configure_ignores_non_contiguous_output_sm)
+{
+    splitOutputs(PDO_OUT_ADDR + 0x10);
+
+    EXPECT_CALL(esc_, read(_, _, _)).Times(AnyNumber());
+    EXPECT_CALL(esc_, read(PDO_OUT_ADDR, static_cast<void *>(output_), 1)).WillOnce(Return(1));
+    pdo_.updateOutput();
+
+    EXPECT_CALL(esc_, write(smPdiAddr(2), _, sizeof(uint8_t))).Times(1);
+    EXPECT_CALL(esc_, write(smPdiAddr(4), _, _)).Times(0);
+    pdo_.activateOutput(true);
+}
+
+TEST_F(PDOSplitOutputTest, isConfigOk_checks_every_contiguous_sm)
+{
+    splitOutputs(PDO_OUT_ADDR + 1);
+
+    // The master reprograms the second SM after configure().
+    setupSm(4, makeSM(PDO_OUT_ADDR + 1, 2, SM_CONTROL_MODE_BUFFERED | SM_CONTROL_DIRECTION_WRITE));
+    ASSERT_EQ(StatusCode::INVALID_OUTPUT_CONFIGURATION, pdo_.isConfigOk());
+}
+
+TEST_F(PDOSplitOutputTest, configureMapping_lays_out_each_sm_assignment_in_turn)
+{
+    splitOutputs(PDO_OUT_ADDR + 1);
+
+    // SM2 (0x1C12) maps 0x7000, SM4 (0x1C14) maps 0x7010: one byte each.
+    CoE::Dictionary dict;
+    auto addByte = [&dict](uint16_t index, uint8_t value)
+    {
+        CoE::Object obj{index, CoE::ObjectCode::VAR, "Output byte", {}};
+        CoE::addEntry<uint8_t>(obj, 0, 8, 0, CoE::Access::READ | CoE::Access::WRITE,
+                               CoE::DataType::UNSIGNED8, "Val", value);
+        dict.push_back(std::move(obj));
+    };
+    auto addMapping = [&dict](uint16_t index, uint16_t object)
+    {
+        CoE::Object obj{index, CoE::ObjectCode::RECORD, "RxPDO map", {}};
+        CoE::addEntry<uint8_t>(obj, 0, 8, 0, CoE::Access::READ, CoE::DataType::UNSIGNED8, "Count", uint8_t{1});
+        CoE::addEntry<uint32_t>(obj, 1, 32, 8, CoE::Access::READ, CoE::DataType::UNSIGNED32, "M1",
+                                makeMappingEntry(object, 0, 8));
+        dict.push_back(std::move(obj));
+    };
+    auto addAssign = [&dict](uint16_t index, uint16_t pdo)
+    {
+        CoE::Object obj{index, CoE::ObjectCode::RECORD, "RxPDO assign", {}};
+        CoE::addEntry<uint8_t>(obj, 0, 8, 0, CoE::Access::READ, CoE::DataType::UNSIGNED8, "Count", uint8_t{1});
+        CoE::addEntry<uint16_t>(obj, 1, 16, 8, CoE::Access::READ, CoE::DataType::UNSIGNED16, "PDO 1", pdo);
+        dict.push_back(std::move(obj));
+    };
+    addByte(0x7000, 0xAA);
+    addByte(0x7010, 0xBB);
+    addMapping(0x1600, 0x7000);
+    addMapping(0x1601, 0x7010);
+    addAssign(0x1C12, 0x1600);
+    addAssign(0x1C14, 0x1601);
+
+    ASSERT_EQ(StatusCode::ECAT_NO_ERROR, pdo_.configureMapping(dict));
+
+    auto [obj0, first] = CoE::findObject(dict, 0x7000, 0);
+    auto [obj1, second] = CoE::findObject(dict, 0x7010, 0);
+    ASSERT_EQ(static_cast<void *>(output_),     first->data);
+    ASSERT_EQ(static_cast<void *>(output_ + 1), second->data);
+    ASSERT_EQ(0xAA, output_[0]);
+    ASSERT_EQ(0xBB, output_[1]);
+}
