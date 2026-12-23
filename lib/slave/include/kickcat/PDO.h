@@ -1,6 +1,8 @@
 #ifndef KICKCAT_SLAVE_PDO_H_
 #define KICKCAT_SLAVE_PDO_H_
 
+#include <array>
+
 #include "AbstractESC.h"
 #include "kickcat/protocol.h"
 #include "kickcat/CoE/OD.h"
@@ -50,14 +52,20 @@ namespace kickcat
 
         void releaseMapping();
 
+        using SmRegisters = std::array<SyncManager::Register, reg::SYNC_MANAGER_MAX>;
+        static std::vector<SyncManagerConfig> collectSms(SmRegisters const& registers, uint8_t direction);
+        bool collectMappings(CoE::Dictionary& dict, std::vector<SyncManagerConfig> const& sms, uint32_t max_size, std::vector<MappedEntry>& out);
+
         AbstractESC* esc_;
         void* input_                = {nullptr};
         uint32_t input_size_        = 0;
-        SyncManagerConfig sm_input_ = {};
+        SyncManagerConfig sm_input_ = {};   // whole input range, possibly over several contiguous SMs
+        std::vector<SyncManagerConfig> sm_inputs_;
 
         void* output_                = {nullptr};
         uint32_t output_size_        = 0;
-        SyncManagerConfig sm_output_ = {};
+        SyncManagerConfig sm_output_ = {};  // whole output range, possibly over several contiguous SMs
+        std::vector<SyncManagerConfig> sm_outputs_;
 
         std::vector<MappedEntry> bound_entries_;
     };

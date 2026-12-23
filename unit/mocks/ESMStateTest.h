@@ -46,6 +46,12 @@ public:
         pdo_.setInput(buffer_in_, sizeof(buffer_in_));
         pdo_.setOutput(buffer_out_, sizeof(buffer_out_));
 
+        // PDO::configure() scans every SM; the ones after SM3 read as unused (zeroed by the caller).
+        EXPECT_CALL(esc_, read(AllOf(Ge(reg::SYNC_MANAGER + sizeof(SyncManager::Register) * 4),
+                                     Lt(reg::SYNC_MANAGER + sizeof(SyncManager::Register) * reg::SYNC_MANAGER_MAX)),
+                               _, sizeof(SyncManager::Register)))
+            .Times(AnyNumber());
+
         SetUpSpecific();
     }
 
