@@ -114,6 +114,7 @@ namespace kickcat::sim
         sim.esc = std::make_unique<EmulatedESC>();
         sim.pdo   = std::make_unique<PDO>(sim.esc.get());
         sim.slave = std::make_unique<slave::Slave>(sim.esc.get(), sim.pdo.get());
+        sim.esc->setDcAlwaysLocked(config.value("dc_always_locked", false));
 
         std::vector<uint8_t> eeprom_image;
         if (config.contains("esi"))
@@ -134,7 +135,9 @@ namespace kickcat::sim
                 ESI::Parser parser;
                 ESI::Device device = parser.loadDevice(esi_full_path, filter);
                 CoE::materializeStorage(device.dictionary);
-                eeprom_image = ESI::buildEepromImage(device);
+                ESI::SIIOptions sii_options;
+                sii_options.order_code_first = config.value("sii_order_code_first", false);
+                eeprom_image = ESI::buildEepromImage(device, sii_options);
                 sim.esc->loadEeprom(eeprom_image);
                 configureDeviceDictionary(sim, device);
             }
@@ -182,6 +185,11 @@ namespace kickcat::sim
         else
         {
             throw std::runtime_error("Config file " + config_path + " missing 'eeprom' or 'esi' field");
+        }
+
+        if (config.contains("station_alias"))
+        {
+            sim.esc->setStationAlias(config["station_alias"].get<uint16_t>());
         }
 
         configureFoE(sim, config, config_dir, eeprom_image);

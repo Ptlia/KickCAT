@@ -59,7 +59,7 @@ namespace
     }
 }
 
-eeprom::SII buildSII(Device const& device)
+eeprom::SII buildSII(Device const& device, SIIOptions const& options)
 {
     eeprom::SII sii;
     sii.strings.push_back(std::string{});  // index 0 is the reserved empty string
@@ -129,10 +129,18 @@ eeprom::SII buildSII(Device const& device)
     {
         device_name = device.type;
     }
+    // The order code is not surfaced by the ESI parser: the device type stands in.
+    if (options.order_code_first)
+    {
+        sii.general.device_order_id = sii.registerString(device.type);
+    }
     sii.general.device_name_id    = sii.registerString(device_name);
     sii.general.group_info_id     = sii.registerString(device.group_type);
     sii.general.group_info_id_dup = sii.general.group_info_id;
-    sii.general.device_order_id   = sii.registerString(device.type);  // order code not surfaced; type stands in
+    if (not options.order_code_first)
+    {
+        sii.general.device_order_id = sii.registerString(device.type);
+    }
 
     if (device.mailbox)
     {
@@ -245,12 +253,12 @@ eeprom::SII buildSII(Device const& device)
     return sii;
 }
 
-std::vector<uint8_t> buildEepromImage(Device const& device)
+std::vector<uint8_t> buildEepromImage(Device const& device, SIIOptions const& options)
 {
     if (device.eeprom and not device.eeprom->raw_data.empty())
     {
         return device.eeprom->raw_data;  // ESI already shipped a full image
     }
-    return buildSII(device).serialize();
+    return buildSII(device, options).serialize();
 }
 }

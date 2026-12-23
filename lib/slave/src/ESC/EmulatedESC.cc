@@ -4,6 +4,7 @@
 #include "kickcat/Error.h"
 #include "kickcat/OS/Filesystem.h"
 #include "kickcat/OS/Time.h"
+#include "kickcat/SIIParser.h"
 #include "kickcat/debug.h"
 
 
@@ -154,6 +155,23 @@ namespace kickcat
     }
 
 
+    void EmulatedESC::setStationAlias(uint16_t alias)
+    {
+        // The info area spans words 0..7: pad a shorter image.
+        if (eeprom_.size() < 8)
+        {
+            eeprom_.resize(8, 0);
+        }
+        eeprom_[4] = alias;
+
+        eeprom::InfoEntry info{};
+        std::memcpy(&info, eeprom_.data(), 8 * sizeof(uint16_t));
+        eeprom_[7] = static_cast<uint16_t>((eeprom_[7] & 0xFF00) | eeprom::computeInfoCRC(info));
+
+        memory_.station_alias = alias;
+    }
+
+
     void EmulatedESC::setClockDrift(double ppm)
     {
         nanoseconds now = since_ecat_epoch();
@@ -226,6 +244,16 @@ namespace kickcat
             //    that also acts between updates
             //  - speed counter diff (0x932) and its filter (0x935) are not modeled
             int64_t dt = (localSystemTime().count() - delay) - static_cast<int64_t>(received);
+
+            if (dc_always_locked_)
+            {
+                // Also covers the loop filter reset below: the difference is already zero.
+                dc_correction_ -= nanoseconds(dt);
+                dc_diff_filtered_ = 0;
+                uint32_t const locked = 0;
+                std::memcpy(memory_.DC + (reg::DC_SYSTEM_TIME_DIFF - reg::DC_RECEIVED_TIME), &locked, sizeof(locked));
+                return;
+            }
 
             uint16_t speed_counter_start;
             std::memcpy(&speed_counter_start, memory_.DC + (reg::DC_SPEED_CNT_START - reg::DC_RECEIVED_TIME), sizeof(speed_counter_start));
